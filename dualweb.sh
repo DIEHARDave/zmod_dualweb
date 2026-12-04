@@ -35,6 +35,18 @@ LOG=/opt/config/mod_data/log/zmod_dualweb.log
 # "dualweb.sh restart" after changing one.
 EXTRA=/opt/config/mod_data/dualweb.d
 
+# With web_screen = 0 (Zmod's :8010 remote screen off), Zmod's S70httpd starts its small
+# zmod_httpd on port 80 instead of nginx. zmod_httpd only serves files and /webcam/: it
+# answers /websocket with index.html, so Fluidd/Mainsail on port 80 never reach Moonraker.
+# Then this server takes port 80 too, with Zmod's interface and the same proxies.
+S70=/usr/data/zmod/zmod/.shell/root/S70httpd
+port80_needed() {
+    grep -q "web_screen = 0" /opt/config/mod_data/variables.cfg 2>/dev/null || pidof zmod_httpd >/dev/null
+}
+serving_port80() {
+    running && grep -q "listen 80;" "$CONF" 2>/dev/null
+}
+
 CLIENT=fluidd
 [ -f /opt/config/mod_data/web.conf ] && . /opt/config/mod_data/web.conf
 case "$CLIENT" in
@@ -102,12 +114,50 @@ start() {
         echo "dualweb: no port 80 server in Zmod's nginx template" >&2
         exit 1
     fi
+
+    # Port 80 as well, in place of zmod_httpd: a copy of the server block with Zmod's
+    # interface, added just before the http block closes.
+    PORT80=
+    if port80_needed; then
+        PORT80=1
+        awk -v p="$PORT" -v o="$OTHER" -v c="$CLIENT" '
+            /^    server \{/ { inb = 1 }
+            inb { blk = blk $0 "\n"; if ($0 ~ /^    \}$/) inb = 0 }
+            /^\}$/ && blk != "" {
+                sub("listen " p ";", "listen 80;", blk)
+                sub("root /root/" o "/;", "root /root/" c "/;", blk)
+                printf "%s", blk
+            }
+            { print }
+        ' "$CONF" > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+        if ! grep -q "listen 80;" "$CONF"; then
+            echo "dualweb: could not add the port 80 server" >&2
+            exit 1
+        fi
+    fi
+
     if ! "$BIN" -t -q -c "$CONF" -e "$LOG"; then
         echo "dualweb: nginx rejected $CONF, see $LOG" >&2
         exit 1
     fi
-    "$BIN" -c "$CONF" -e "$LOG" || exit 1
-    echo "dualweb: $CLIENT on port 80, $OTHER on port $PORT"
+    if [ -n "$PORT80" ]; then
+        killall zmod_httpd 2>/dev/null
+        i=0
+        while netstat -ltn 2>/dev/null | grep -q ':80 .*LISTEN' && [ $i -lt 5 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+    fi
+    if ! "$BIN" -c "$CONF" -e "$LOG"; then
+        # Do not leave port 80 empty
+        [ -n "$PORT80" ] && "$S70" start >/dev/null 2>&1
+        exit 1
+    fi
+    if [ -n "$PORT80" ]; then
+        echo "dualweb: $CLIENT on port 80 (in place of zmod_httpd), $OTHER on port $PORT"
+    else
+        echo "dualweb: $CLIENT on port 80, $OTHER on port $PORT"
+    fi
 }
 
 case "$1" in
@@ -115,11 +165,21 @@ case "$1" in
         start
         ;;
     stop)
+        had80=
+        serving_port80 && had80=1
         stop
-        echo "dualweb: port $PORT stopped"
+        if [ -n "$had80" ]; then
+            # Give port 80 back to Zmod's own server
+            "$S70" start >/dev/null 2>&1
+            echo "dualweb: port $PORT stopped, port 80 back to Zmod's zmod_httpd"
+        else
+            echo "dualweb: port $PORT stopped"
+        fi
         ;;
     status)
-        if running; then
+        if serving_port80; then
+            echo "dualweb: $CLIENT on port 80 (in place of zmod_httpd), $OTHER on port $PORT"
+        elif running; then
             echo "dualweb: $CLIENT on port 80, $OTHER on port $PORT"
         else
             echo "dualweb: $CLIENT on port 80, port $PORT not running"

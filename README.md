@@ -33,6 +33,11 @@ files are not changed.
   `RESTART`).
 - `WEB` runs Zmod's own switch for port 80, then restarts port 81 with the
   other interface.
+- With Zmod's remote screen off (`web_screen = 0`), Zmod serves port 80 with
+  its small `zmod_httpd` instead of nginx. That server has no Moonraker proxy,
+  so Fluidd/Mainsail on port 80 can't connect. The plugin then serves port 80
+  too, with Zmod's interface and the same proxies. `DUALWEB STOP=1` gives
+  port 80 back to `zmod_httpd`.
 - Log: `mod_data/log/zmod_dualweb.log`.
 - Other plugins can add pages to port 81: nginx `location` snippets in
   `mod_data/dualweb.d/*.conf` are included in its server block (then
